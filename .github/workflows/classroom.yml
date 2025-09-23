@@ -25,6 +25,28 @@ jobs:
         command: "./tester"
         timeout: 6
         max-score: 1
+    - name: Debug autograder output
+      run: |
+        echo "Autograder result: ${{ steps.compile-and-test.outputs.result }}"
+        echo "Autograder outcome: ${{ steps.compile-and-test.outcome }}"
+    - name: Run detailed tests
+      id: detailed-tests
+      continue-on-error: true
+      shell: bash
+      run: |
+        # Ensure tester is built
+        make tester
+        
+        # Run tests with detailed output, capture exit code
+        set +e  # Don't exit on error
+        ./tester -s > test_output.txt 2>&1
+        test_exit_code=$?
+        set -e  # Re-enable exit on error
+        
+        echo "exit_code=$test_exit_code" >> $GITHUB_OUTPUT
+        echo "detailed_output<<EOF" >> $GITHUB_OUTPUT
+        cat test_output.txt >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
     - name: Create Summary
       id: summary
       shell: bash
@@ -33,23 +55,65 @@ jobs:
         echo "| Test | Status | Score |" >> $GITHUB_STEP_SUMMARY
         echo "|------|--------|-------|" >> $GITHUB_STEP_SUMMARY
         
-        # Function to process test results
-        process_result() {
-          local test_name="$1"
-          local result="$2"
-          local icon="❌"
-          local status="FAILED"
-          
-          if [[ "$result" == *"✓"* ]] || [[ "$result" == "success" ]]; then
-            icon="✅"
-            status="PASSED"
+        # Check overall test result
+        exit_code="${{ steps.detailed-tests.outputs.exit_code }}"
+        detailed_output="${{ steps.detailed-tests.outputs.detailed_output }}"
+        
+        if [[ "$exit_code" == "0" ]]; then
+          echo "| Overall Tests | ✅ PASSED | 1/1 |" >> $GITHUB_STEP_SUMMARY
+          overall_status="PASS"
+        else
+          echo "| Overall Tests | ❌ FAILED | 0/1 |" >> $GITHUB_STEP_SUMMARY
+          overall_status="FAIL"
+        fi
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "## Detailed Test Results" >> $GITHUB_STEP_SUMMARY
+        echo "| Test Case / Section | Status | Details |" >> $GITHUB_STEP_SUMMARY
+        echo "|---------------------|--------|---------|" >> $GITHUB_STEP_SUMMARY
+        
+        # Parse individual test cases and sections from Catch2 output
+        current_testcase=""
+        current_section=""
+        while IFS= read -r line; do
+          # Look for test case headers (lines with dashes followed by test case name)
+          if [[ "$line" =~ ^-+$ ]]; then
+            # Next line should be the test case name
+            read -r next_line
+            if [[ "$next_line" =~ ^([a-zA-Z0-9\ ]+)$ ]]; then
+              current_testcase=$(echo "$next_line" | xargs)
+              current_section=""
+              echo "| **$current_testcase** | 🧪 TEST CASE | - |" >> $GITHUB_STEP_SUMMARY
+            fi
           fi
           
-          echo "| $test_name | $icon $status | $(echo "$result" | grep -o '[0-9]\+/[0-9]\+' || echo '0/1') |" >> $GITHUB_STEP_SUMMARY
-        }
-        
-        # Process each test
-        process_result "compile and test" "${{ steps.compile-and-test.outputs.result }}"
+          # Look for section headers (indented names)
+          if [[ "$line" =~ ^\ \ ([a-zA-Z0-9\ ]+)$ ]] && [[ -n "$current_testcase" ]]; then
+            current_section="${BASH_REMATCH[1]}"
+            current_section=$(echo "$current_section" | xargs)
+          fi
+          
+          # Look for PASSED results
+          if [[ "$line" =~ ^tests\.cpp:[0-9]+:\ PASSED: ]]; then
+            if [[ -n "$current_section" ]]; then
+              echo "| → $current_section | ✅ PASSED | Assertion passed |" >> $GITHUB_STEP_SUMMARY
+            elif [[ -n "$current_testcase" ]]; then
+              echo "| → $current_testcase | ✅ PASSED | Assertion passed |" >> $GITHUB_STEP_SUMMARY
+            fi
+          fi
+          
+          # Look for FAILED results
+          if [[ "$line" =~ ^tests\.cpp:[0-9]+:\ FAILED: ]]; then
+            # Get the next line which contains the actual failure
+            read -r failure_line
+            failure_detail=$(echo "$failure_line" | head -c 60)
+            if [[ -n "$current_section" ]]; then
+              echo "| → $current_section | ❌ FAILED | $failure_detail |" >> $GITHUB_STEP_SUMMARY
+            elif [[ -n "$current_testcase" ]]; then
+              echo "| → $current_testcase | ❌ FAILED | $failure_detail |" >> $GITHUB_STEP_SUMMARY
+            fi
+          fi
+        done <<< "$detailed_output"
         
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "---" >> $GITHUB_STEP_SUMMARY
@@ -59,14 +123,13 @@ jobs:
         echo "║            Test Results                ║" >> $GITHUB_STEP_SUMMARY
         echo "╠════════════════════════════════════════╣" >> $GITHUB_STEP_SUMMARY
         
-        # ASCII results
-        result="${{ steps.compile-and-test.outputs.result }}"
-        
-        if [[ "$result" == *"✓"* ]] || [[ "$result" == "success" ]]; then
-          printf "║ %-30s [PASS] ║\n" "compile and test" >> $GITHUB_STEP_SUMMARY
-        else
-          printf "║ %-30s [FAIL] ║\n" "compile and test" >> $GITHUB_STEP_SUMMARY
-        fi
+        printf "║ %-30s [%s] ║\n" "Overall Tests" "$overall_status" >> $GITHUB_STEP_SUMMARY
         
         echo "╚════════════════════════════════════════╝" >> $GITHUB_STEP_SUMMARY
+        echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "## Raw Test Output" >> $GITHUB_STEP_SUMMARY
+        echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+        echo "$detailed_output" >> $GITHUB_STEP_SUMMARY
         echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
